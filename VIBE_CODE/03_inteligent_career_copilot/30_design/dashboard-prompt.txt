@@ -1,0 +1,27 @@
+Create a premium dark-mode SaaS dashboard for AI Career Copilot.
+
+Layout:
+- Left navigation sidebar
+- Top header
+- Main dashboard
+
+Widgets:
+- Total Applications
+- Interviews
+- Offers
+- Follow-Ups
+
+Include:
+- Application funnel chart
+- Resume performance chart
+- Recent activity feed
+- Upcoming interviews section
+
+Style:
+Linear + Vercel + Stripe Dashboard
+
+Dark theme
+Rounded cards
+Gradient accents
+Modern typography
+Professional spacing

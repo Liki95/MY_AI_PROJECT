@@ -1,0 +1,33 @@
+Create a modern Kanban board UI for AI Career Copilot.
+
+Columns:
+
+Wishlist
+Applied
+Follow-Up
+Interview
+Offer
+Rejected
+
+Each card displays:
+
+Company
+Role
+Resume
+Days Since Applied
+LinkedIn Button
+
+Features:
+
+Drag and drop appearance
+Column counters
+Independent scrolling
+Professional dark theme
+
+Style:
+Linear
+Trello
+Notion
+
+No clutter
+Premium SaaS quality

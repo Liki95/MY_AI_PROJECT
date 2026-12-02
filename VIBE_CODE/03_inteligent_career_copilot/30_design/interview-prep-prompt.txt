@@ -1,0 +1,29 @@
+Create an Interview Preparation Hub screen.
+
+Sections:
+
+Technical Questions
+Behavioral Questions
+Project Experience
+Company Research
+Mock Interview
+
+Cards:
+
+Question
+Difficulty
+Confidence
+Last Reviewed
+
+Mock Interview widget
+
+Progress tracking
+
+Modern dark mode
+
+Style:
+Linear
+Vercel
+Stripe Dashboard
+
+Focus on productivity and learning.

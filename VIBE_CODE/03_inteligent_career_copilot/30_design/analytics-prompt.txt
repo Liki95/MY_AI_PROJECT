@@ -1,0 +1,23 @@
+Create a career analytics dashboard.
+
+Metrics:
+
+Applications
+Interviews
+Offers
+Rejections
+
+Charts:
+
+Application Funnel
+Response Rate
+Interview Conversion
+Offer Conversion
+Resume Effectiveness
+Monthly Activity
+
+Style:
+Modern SaaS
+Dark theme
+Premium analytics
+Minimal but powerful

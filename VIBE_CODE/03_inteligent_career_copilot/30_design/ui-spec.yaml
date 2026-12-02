@@ -1,0 +1,64 @@
+application:
+  name: AI Career Copilot
+  tagline: Local-First LinkedIn Job Search Management Platform
+
+theme:
+  default: dark
+
+layout:
+  sidebar: true
+  topbar: true
+  responsive: true
+
+navigation:
+  - Dashboard
+  - Jobs
+  - Kanban
+  - Resumes
+  - Interviews
+  - Interview Prep
+  - Tasks
+  - Analytics
+  - Settings
+
+design:
+  inspiration:
+    - Linear
+    - Notion
+    - Trello
+    - Vercel
+    - Stripe Dashboard
+
+colors:
+  background: "#0F172A"
+  sidebar: "#111827"
+  card: "#1E293B"
+  primary: "#6366F1"
+  success: "#10B981"
+  warning: "#F59E0B"
+  danger: "#EF4444"
+  text: "#F8FAFC"
+  muted: "#94A3B8"
+
+kanban:
+  columns:
+    - Wishlist
+    - Applied
+    - Follow-Up
+    - Interview
+    - Offer
+    - Rejected
+
+resumeManager:
+  analytics:
+    - Applications
+    - Interviews
+    - Offers
+
+interviewPrep:
+  sections:
+    - Technical Questions
+    - Behavioral Questions
+    - Project Experiences
+    - Company Research
+    - Mock Interview
