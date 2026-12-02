@@ -1,0 +1,16 @@
+{
+  "name": "AI Career Copilot",
+  "short_name": "Career Copilot",
+  "description": "Offline-first LinkedIn job tracker, resume workspace, and job-specific interview prep with optional cloud sync.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0F19",
+  "theme_color": "#6366F1",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

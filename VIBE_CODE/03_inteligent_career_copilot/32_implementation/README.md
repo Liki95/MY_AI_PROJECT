@@ -1,10 +1,10 @@
 # AI Career Copilot v2
 
-**Local-First LinkedIn Job Search Management & Interview Preparation Platform**
+**Offline-First + Cloud-Synced LinkedIn Job Search Management & Interview Preparation Platform**
 
-AI Career Copilot is a privacy-first, offline-capable SaaS workspace for managing your complete job search lifecycle — from saving LinkedIn job URLs and tracking resumes on a drag-and-drop Kanban board, to preparing for interviews, logging post-interview feedback, and analyzing conversion funnels.
+AI Career Copilot is a privacy-respecting, offline-first SaaS workspace for managing your complete job search lifecycle — from saving LinkedIn job URLs and tailoring job-specific resume versions on a drag-and-drop Kanban board, to preparing inside job-specific interview workspaces and analyzing conversion funnels across **Laptop, Mobile, and Tablet**.
 
-All user data stays locally on your device in **IndexedDB**. Optional Gemini AI features (Resume Match, Follow-Up Email Drafts, and AI Interview Question Coach) run through a thin server-side `/api/ai` endpoint so `GEMINI_API_KEY` never reaches the browser.
+All data works immediately in **Guest Mode** using **IndexedDB**, with optional **Google Sign-In (Firebase Authentication)** to sync jobs, interview workspaces, resume metadata, and synced AI preferences in **Cloud Firestore** while storing uploaded PDF/DOCX resume binaries in **Firebase Cloud Storage**. AI Assist defaults to local **Ollama** (`http://localhost:11434`) with optional device-local **Personal Gemini Key** support (and Phase 2 interfaces for OpenAI, Groq, and DeepSeek) — never using any shared server API keys.
 
 ---
 
@@ -65,8 +65,12 @@ flowchart LR
     User --> React
 
     React --> Zustand
+    Zustand --> IndexedDB[IndexedDB Cache]
 
-    Zustand --> IndexedDB
+    React --> FirebaseAuth[Firebase Auth · Google Sign-In]
+    Zustand <--> SyncEngine[Offline Sync Outbox & Delta Pull]
+    SyncEngine <--> Firestore[(Firestore Cloud Truth)]
+    SyncEngine <--> CloudStorage[(Firebase Storage · PDF/DOCX)]
 
     React --> Dashboard
     React --> Jobs
@@ -92,7 +96,10 @@ flowchart LR
     InterviewWorkspace --> MockInterview[Mock Interview]
     InterviewWorkspace --> Notes[Interview & Follow-Up Notes]
 
-    Analytics --> FutureAI[Optional Gemini AI]
+    React --> AISettings[Per-User AI Settings]
+    AISettings --> Ollama[Ollama · Default Localhost]
+    AISettings --> GeminiPersonal[Gemini · Device-Local Key]
+    AISettings -.-> FutureAI[Phase 2: OpenAI / Groq / DeepSeek]
 ```
 
 ---
@@ -100,12 +107,13 @@ flowchart LR
 ## Tech Stack
 
 - **Frontend:** React 18, TypeScript, Vite, Tailwind CSS (dark mode default + light mode)
-- **State:** Zustand
-- **Persistence:** IndexedDB (`idb`) — 100% local-first & offline-capable
+- **State:** Zustand with offline-first mutation outbox
+- **Offline Cache:** IndexedDB (`idb`) isolated per workspace (`ai-career-copilot` Guest DB or `ai-career-copilot-u-<uid>`)
+- **Cloud Sync & Storage:** Firebase Authentication (Google Sign-In), Cloud Firestore (metadata + workspaces), Firebase Cloud Storage (PDF/DOCX files)
 - **Drag & Drop:** `@dnd-kit/core`
 - **Charts:** Recharts
 - **Icons:** Lucide React
-- **Optional AI Gateway:** Server-side Gemini endpoint (`/api/ai`, works in Vite dev/preview and Vercel Functions `api/ai.ts`)
+- **AI Providers:** Ollama default (`http://localhost:11434`, recommended: `llama3.2`, `qwen3`, `deepseek-r1`, `mistral`), Personal Gemini Key (stored locally on device only), plus Phase 2 provider interfaces (`openai`, `groq`, `deepseek`)
 
 ---
 
@@ -154,14 +162,21 @@ npm.cmd run preview      # Serves production build + /api/ai at http://localhost
 npm.cmd test             # Runs Vitest unit & IndexedDB persistence tests
 ```
 
-### Environment Variables (Optional AI)
+### Environment Variables (Firebase & Ollama)
 
-The local Vite server automatically checks `32_implementation/.env` and `VIBE_CODE/.env` for:
+Copy `.env.example` to `.env` if deploying with Firebase sync enabled:
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `GEMINI_API_KEY` | optional | Enables server-side `/api/ai` (Resume Match, Follow-Up drafts, Question Coach). Never sent to the browser. |
-| `GEMINI_MODEL` | optional | Override preferred Gemini model (defaults to `gemini-3.1-flash-lite` with automatic fallback). |
+| `VITE_OLLAMA_BASE_URL` | optional | Default local Ollama endpoint (`http://localhost:11434`). |
+| `VITE_FIREBASE_API_KEY` | optional | Firebase Web App API key (or configure at runtime in Settings). |
+| `VITE_FIREBASE_AUTH_DOMAIN` | optional | Firebase Auth domain (`<project>.firebaseapp.com`). |
+| `VITE_FIREBASE_PROJECT_ID` | optional | Firebase project ID. |
+| `VITE_FIREBASE_STORAGE_BUCKET` | optional | Firebase Storage bucket for resume PDF/DOCX binaries. |
+| `VITE_FIREBASE_MESSAGING_SENDER_ID` | optional | Firebase sender ID. |
+| `VITE_FIREBASE_APP_ID` | optional | Firebase Web App ID. |
+
+> **API Key Privacy:** Personal Gemini keys are stored **strictly on the local device** and are never synced to Firestore or committed to `.env`. No shared server `GEMINI_API_KEY` or `OPENAI_API_KEY` is ever used.
 
 ---
 

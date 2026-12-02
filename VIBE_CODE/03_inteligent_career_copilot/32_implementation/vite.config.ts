@@ -1,32 +1,20 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig, loadEnv, type Plugin } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { handleAiHttp, readJsonBody } from './server/http';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * Local /api/ai endpoint for `vite` and `vite preview` (same handler as the Vercel function).
- * GEMINI_API_KEY is read from <impl>/.env, then VIBE_CODE/.env — and stays on the server.
+ * Local /api/ai endpoint for `vite` and `vite preview`.
+ * Never reads shared GEMINI_API_KEY / OPENAI_API_KEY from `.env`; accepts only device-supplied personal keys per request.
  */
-function aiApi(mode: string): Plugin {
-  const dirs = [here, path.resolve(here, '..', '..')];
-  const pick = (name: string) => {
-    for (const d of dirs) {
-      const v = loadEnv(mode, d, '')[name];
-      if (v) return v;
-    }
-    return process.env[name];
-  };
-  const key = pick('GEMINI_API_KEY');
-  const model = pick('GEMINI_MODEL');
-  if (model && !process.env.GEMINI_MODEL) process.env.GEMINI_MODEL = model;
-
+function aiApi(): Plugin {
   const middleware = async (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, next: () => void) => {
     const url = req.url?.split('?')[0];
     if (url !== '/api/ai') return next();
-    await handleAiHttp(req, res, key, () => readJsonBody(req));
+    await handleAiHttp(req, res, undefined, () => readJsonBody(req));
   };
   return {
     name: 'career-copilot-ai-api',
@@ -35,8 +23,8 @@ function aiApi(mode: string): Plugin {
   };
 }
 
-export default defineConfig(({ mode }) => ({
-  plugins: [react(), aiApi(mode)],
+export default defineConfig(() => ({
+  plugins: [react(), aiApi()],
   resolve: { alias: { '@': path.resolve(here, 'src') } },
   server: { port: 5180, host: '127.0.0.1' },
   preview: { port: 5180, host: '127.0.0.1' },

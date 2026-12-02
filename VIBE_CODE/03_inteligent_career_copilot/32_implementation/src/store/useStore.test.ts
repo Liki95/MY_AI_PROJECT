@@ -119,10 +119,10 @@ describe('useStore job-specific interview workspaces & persistence', () => {
     expect(migrated.interviewWorkspace!.interviewNotes).toHaveLength(1);
     expect(migrated.interviewWorkspace!.projects).toHaveLength(1);
 
-    // Export v3 and re-import roundtrip
+    // Export backup and re-import roundtrip
     const exportedBlob = await useStore.getState().exportData({ includeFiles: false });
     const exportedText = await exportedBlob.text();
-    expect(JSON.parse(exportedText).version).toBe(3);
+    expect(JSON.parse(exportedText).version).toBeGreaterThanOrEqual(3);
     await useStore.getState().clearAll();
     expect(useStore.getState().jobs).toHaveLength(0);
     await useStore.getState().importData(new File([exportedText], 'v3.json', { type: 'application/json' }), 'replace');

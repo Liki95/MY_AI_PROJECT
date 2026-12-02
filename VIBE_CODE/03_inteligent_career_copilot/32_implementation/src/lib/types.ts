@@ -90,6 +90,28 @@ export interface InterviewWorkspace {
   followUpNotes: string;
 }
 
+export interface FileRef {
+  blobId: string;
+  fileName: string;
+  fileType: string;
+  fileSize: number;
+  storagePath: string | null; // Firebase Storage path: users/{uid}/resumes/{blobId}/{fileName}
+  uploadedAt: string | null;
+}
+
+export const AI_PROVIDERS = ['ollama', 'gemini', 'openai', 'groq', 'deepseek'] as const;
+export type AiProviderId = (typeof AI_PROVIDERS)[number];
+export type GeminiMode = 'personal' | 'platform';
+
+export interface AiPreferences {
+  activeProvider: AiProviderId; // Default: 'ollama'
+  selectedModels: Record<AiProviderId, string>;
+  temperature: number; // Default: 0.2
+  ollamaBaseUrl: string;
+  geminiMode: GeminiMode; // Default: 'personal' ('platform' reserved for future)
+  updatedAt: string;
+}
+
 export interface ResumeAiTailoring {
   matchScore?: number;
   matchingSkills?: string[];
@@ -109,6 +131,7 @@ export interface JobResumeVersion {
   fileType: string | null;
   fileSize: number | null;
   file: Blob | null;
+  fileRef?: FileRef | null;
   text: string;
   emphasize: string[];
   reduceEmphasis: string[];
@@ -137,6 +160,8 @@ export interface Job {
   status: JobStatus;
   statusHistory: { status: JobStatus; at: string }[];
   updatedAt: string;
+  clientUpdatedAtMs?: number;
+  deletedAt?: string | null;
   interviewWorkspace?: InterviewWorkspace;
 }
 
@@ -147,10 +172,14 @@ export interface Resume {
   fileType: string | null;
   fileSize: number | null;
   file: Blob | null;
+  fileRef?: FileRef | null;
   text: string;
   archived: boolean;
   isDefault: boolean;
   createdAt: string;
+  updatedAt?: string;
+  clientUpdatedAtMs?: number;
+  deletedAt?: string | null;
 }
 
 export const INTERVIEW_ROUNDS = ['HR', 'Technical 1', 'Technical 2', 'Managerial', 'Director', 'Offer Discussion'] as const;
@@ -171,6 +200,9 @@ export interface Interview {
   status: (typeof INTERVIEW_STATUSES)[number];
   outcome: (typeof INTERVIEW_OUTCOMES)[number];
   notes: string;
+  updatedAt?: string;
+  clientUpdatedAtMs?: number;
+  deletedAt?: string | null;
 }
 
 export const TASK_TYPES = ['Follow-Up', 'Interview Task', 'Application Task', 'Recruiter Follow-Up', 'Preparation Task', 'Deadline'] as const;
@@ -186,6 +218,9 @@ export interface Task {
   status: 'Open' | 'Done';
   jobId: string | null;
   completedAt: string | null;
+  updatedAt?: string;
+  clientUpdatedAtMs?: number;
+  deletedAt?: string | null;
 }
 
 export interface Activity {
@@ -194,6 +229,9 @@ export interface Activity {
   message: string;
   at: string;
   jobId?: string | null;
+  updatedAt?: string;
+  clientUpdatedAtMs?: number;
+  deletedAt?: string | null;
 }
 
 export interface Snapshot {
@@ -202,6 +240,7 @@ export interface Snapshot {
   interviews: Interview[];
   tasks: Task[];
   activities: Activity[];
+  aiPreferences?: AiPreferences;
   // Legacy global arrays retained optionally for non-destructive migration & older backup imports
   questions?: Question[];
   projects?: Project[];

@@ -37,6 +37,7 @@ async function callGemini(
   system: string,
   user: string,
   preferred?: string,
+  temperature = 0.2,
 ): Promise<{ text: string; model: string } | { error: string; status: number }> {
   const models = [preferred, ...DEFAULT_MODELS].filter((m, i, a): m is string => !!m && a.indexOf(m) === i);
   let lastStatus = 502;
@@ -53,7 +54,7 @@ async function callGemini(
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: system }] },
             contents: [{ role: 'user', parts: [{ text: user }] }],
-            generationConfig: { temperature: 0.3, maxOutputTokens: 6000, responseMimeType: 'application/json' },
+            generationConfig: { temperature, maxOutputTokens: 6000, responseMimeType: 'application/json' },
           }),
         });
         if (res.ok) {
@@ -151,19 +152,25 @@ function buildQuestions(p: Record<string, unknown>) {
 
 /* ---------------- public API ---------------- */
 export function aiStatus(apiKey: string | undefined) {
-  return { configured: Boolean(apiKey && apiKey.trim()), provider: 'gemini' };
+  return { configured: Boolean(apiKey && apiKey.trim()), provider: 'gemini-personal-proxy', defaultProvider: 'ollama' };
 }
 
-export async function runAiTask(apiKey: string | undefined, task: unknown, payload: unknown, preferredModel?: string): Promise<AiResult> {
+export async function runAiTask(
+  apiKey: string | undefined,
+  task: unknown,
+  payload: unknown,
+  preferredModel?: string,
+  temperature = 0.2,
+): Promise<AiResult> {
   if (!apiKey || !apiKey.trim()) {
-    return { status: 503, body: { error: { code: 'AI_NOT_CONFIGURED', message: 'AI is not configured. Add GEMINI_API_KEY to the server environment to enable optional AI features.' } } };
+    return { status: 400, body: { error: { code: 'MISSING_API_KEY', message: 'Provide a personal Gemini API key on this device or use local Ollama.' } } };
   }
   const p = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
   const built =
     task === 'resume-match' ? buildResumeMatch(p) : task === 'follow-up' ? buildFollowUp(p) : task === 'interview-questions' ? buildQuestions(p) : { error: 'Unknown AI task.' };
   if ('error' in built) return { status: 400, body: { error: { code: 'INVALID_INPUT', message: built.error } } };
 
-  const out = await callGemini(apiKey.trim(), built.system, built.user, preferredModel);
+  const out = await callGemini(apiKey.trim(), built.system, built.user, preferredModel, temperature);
   if ('error' in out) return { status: out.status, body: { error: { code: out.status === 401 ? 'AI_AUTH_FAILED' : 'AI_UNAVAILABLE', message: out.error } } };
 
   const json = parseJson(out.text) as Record<string, unknown> | null;

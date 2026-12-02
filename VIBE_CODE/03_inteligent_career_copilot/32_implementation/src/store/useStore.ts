@@ -1,14 +1,24 @@
 import { create } from 'zustand';
+import { bindAiPreferencesGetter } from '@/lib/ai';
+import { downloadResumeBlob } from '@/lib/cloudStorage';
 import {
-  clearStores, deleteItem, getMeta, loadAll, putItem, putMany, setMeta, STORES, type StoreName,
+  buildFileRefFromBlob, clearGuestStores, clearOutbox, clearStores, deleteItem, getBlobById, getGuestMeta, getMeta,
+  GUEST_DB_NAME, loadAll, loadAllFrom, loadGuestSnapshot, putBlob, putItem, putMany, putOutbox, setActiveWorkspaceDb,
+  setGuestMeta, setMeta, STORES, type StoreName, type SyncStoreName, userDbName,
 } from '@/lib/db';
 import { buildDemoData, isDemoId } from '@/lib/demo';
 import {
-  type Activity, type CompanyPrep, type CompanyResearch, type Confidence, type Interview, type InterviewNote, type InterviewWorkspace,
-  type Job, type JobResumeVersion, type JobStatus, type MockSession, type Project, type Question, type Resume, type Task,
-} from '@/lib/types';
+  isFirebaseConfigured, signInWithGooglePopupOrRedirect, signOutFirebase, subscribeAuthState, type AuthUserSummary,
+} from '@/lib/firebase';
+import { defaultAiPreferences, normalizeAiPreferences } from '@/lib/providers';
 import { normalizeResumeVersion, suggestVersionName } from '@/lib/resumeVersion';
-import { blobToDataUrl, dataUrlToBlob, isLinkedInUrl, nowIso, todayKey, uid } from '@/lib/utils';
+import { syncEngine, type SyncState } from '@/lib/syncEngine';
+import {
+  type Activity, type AiPreferences, type CompanyPrep, type CompanyResearch, type Confidence, type FileRef, type Interview,
+  type InterviewNote, type InterviewWorkspace, type Job, type JobResumeVersion, type JobStatus, type MockSession, type Project,
+  type Question, type Resume, type Task,
+} from '@/lib/types';
+import { blobToDataUrl, dataUrlToBlob, downloadBlob, isLinkedInUrl, nowIso, todayKey, uid } from '@/lib/utils';
 import { createJobWorkspace, migrateLegacyPrepToJobs, normalizeWorkspace } from '@/lib/workspace';
 
 export type Theme = 'dark' | 'light';
@@ -18,11 +28,20 @@ export interface Toast {
   tone: 'success' | 'error' | 'info';
 }
 
-type CoreKeys = 'jobs' | 'resumes' | 'interviews' | 'tasks' | 'activities';
+export interface GuestMigrationPrompt {
+  uid: string;
+  jobs: number;
+  resumes: number;
+  interviews: number;
+  tasks: number;
+}
+
+type CoreKeys = SyncStoreName;
 const CORE_STORES: Record<CoreKeys, StoreName> = {
   jobs: 'jobs', resumes: 'resumes', interviews: 'interviews', tasks: 'tasks', activities: 'activities',
 };
 const LEGACY_PREP_STORES: readonly StoreName[] = ['questions', 'projects', 'companies', 'notes', 'mocks'];
+const ACTIVE_UID_KEY = 'acc-active-uid';
 
 export type NewJob = Partial<Omit<Job, 'id' | 'statusHistory' | 'updatedAt'>> & { company: string; role: string };
 
@@ -41,12 +60,28 @@ interface State extends CoreState {
   search: string;
   toasts: Toast[];
 
+  // Auth, multi-device sync, and per-user AI preferences
+  authUser: AuthUserSummary | null;
+  authReady: boolean;
+  syncStatus: SyncState;
+  pendingSyncCount: number;
+  lastSyncedAt: string | null;
+  guestMigrationPrompt: GuestMigrationPrompt | null;
+  aiPreferences: AiPreferences;
+
   init: () => Promise<void>;
   setTheme: (t: Theme) => void;
   setSearch: (q: string) => void;
   toast: (message: string, tone?: Toast['tone']) => void;
   dismissToast: (id: string) => void;
   log: (type: Activity['type'], message: string, jobId?: string | null) => void;
+
+  signInWithGoogle: () => Promise<void>;
+  signOut: () => Promise<void>;
+  resolveGuestMigration: (choice: 'merge' | 'discard') => Promise<void>;
+  syncNow: () => Promise<void>;
+  updateAiPreferences: (patch: Partial<AiPreferences>) => Promise<void>;
+  downloadResumeFile: (fileRef: FileRef | null | undefined, localBlob: Blob | null | undefined, fallbackName: string) => Promise<void>;
 
   addJob: (j: NewJob) => Job;
   updateJob: (id: string, patch: Partial<Job>) => void;
@@ -68,7 +103,7 @@ interface State extends CoreState {
   addWorkspaceMock: (jobId: string, m: Omit<MockSession, 'id'>) => void;
 
   addResume: (r: { name: string; file?: File | null; text?: string }) => Promise<Resume>;
-  updateResume: (id: string, patch: Partial<Resume>) => void;
+  updateResume: (id: string, patch: Partial<Resume>) => Promise<void>;
   setDefaultResume: (id: string) => void;
   deleteResume: (id: string) => void;
   assignResume: (resumeId: string, jobIds: string[]) => void;
@@ -113,21 +148,173 @@ const persistQuiet = (p: Promise<unknown>) =>
     useStore.getState().toast('Could not save to local storage. Your browser may be blocking IndexedDB.', 'error');
   });
 
+function safeLocalGet(k: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(k) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeLocalSet(k: string, v: string | null) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (v === null) localStorage.removeItem(k);
+    else localStorage.setItem(k, v);
+  } catch {
+    /* ignore */
+  }
+}
+
+let loadedWorkspaceUid: string | null = null;
+let authUnsub: (() => void) | null = null;
+
 export const useStore = create<State>((set, get) => {
+  bindAiPreferencesGetter(() => get().aiPreferences);
+
+  const enqueueSync = (store: CoreKeys, docId: string, op: 'upsert' | 'delete', clientUpdatedAtMs: number) => {
+    const activeUid = get().authUser?.uid;
+    if (!activeUid) return;
+    const dbName = userDbName(activeUid);
+    void persistQuiet(
+      putOutbox({ key: `${store}:${docId}`, store, docId, op, clientUpdatedAtMs }, dbName).then(() => {
+        set((s) => ({ pendingSyncCount: Math.max(s.pendingSyncCount, 1), syncStatus: navigator.onLine ? 'syncing' : 'offline' }));
+        syncEngine.scheduleFlush();
+      }),
+    );
+  };
+
   const upsert = <K extends CoreKeys>(key: K, item: CoreState[K][number]) => {
+    const ms = Date.now();
+    const stamped = {
+      ...item,
+      updatedAt: (item as { updatedAt?: string }).updatedAt || nowIso(),
+      clientUpdatedAtMs: ms,
+      deletedAt: null,
+    } as CoreState[K][number];
     set((s) => {
       const list = s[key] as Array<{ id: string }>;
-      const exists = list.some((x) => x.id === (item as { id: string }).id);
-      const next = exists ? list.map((x) => (x.id === (item as { id: string }).id ? item : x)) : [item, ...list];
+      const exists = list.some((x) => x.id === (stamped as { id: string }).id);
+      const next = exists ? list.map((x) => (x.id === (stamped as { id: string }).id ? stamped : x)) : [stamped, ...list];
       return { [key]: next } as unknown as Partial<State>;
     });
-    void persistQuiet(putItem(CORE_STORES[key] as never, item as never));
+    void persistQuiet(putItem(CORE_STORES[key] as never, stamped as never));
+    enqueueSync(key, (stamped as { id: string }).id, 'upsert', ms);
   };
 
   const remove = (key: CoreKeys, id: string) => {
+    const ms = Date.now();
     set((s) => ({ [key]: (s[key] as Array<{ id: string }>).filter((x) => x.id !== id) }) as unknown as Partial<State>);
     void persistQuiet(deleteItem(CORE_STORES[key], id));
+    enqueueSync(key, id, 'delete', ms);
   };
+
+  /** Hydrates active IndexedDB snapshot + normalizes jobs/workspaces + runs legacy v2 migration if needed. */
+  async function hydrateFromActiveDb(targetUid: string | null): Promise<void> {
+    setActiveWorkspaceDb(targetUid);
+    loadedWorkspaceUid = targetUid;
+
+    const snap = await loadAll();
+    let jobs = snap.jobs
+      .filter((j) => !j.deletedAt)
+      .map((j) => {
+        const ws = normalizeWorkspace(j.interviewWorkspace);
+        const rv = normalizeResumeVersion(j.resumeVersion);
+        return { ...j, ...(ws ? { interviewWorkspace: ws } : {}), ...(rv ? { resumeVersion: rv } : {}) };
+      });
+
+    // One-time non-destructive migration of any legacy global prep stores into job-specific workspaces
+    const alreadyMigrated = await getMeta<boolean>('jobWorkspacesMigratedV3');
+    if (!alreadyMigrated) {
+      const { jobs: migrated, changed } = migrateLegacyPrepToJobs(jobs, snap.interviews, {
+        questions: snap.questions,
+        projects: snap.projects,
+        companies: snap.companies,
+        notes: snap.notes,
+        mocks: snap.mocks,
+      });
+      jobs = migrated;
+      if (changed) await putMany('jobs', jobs);
+      await clearStores(LEGACY_PREP_STORES);
+      await setMeta('jobWorkspacesMigratedV3', true);
+    }
+
+    const resumes = snap.resumes.filter((r) => !r.deletedAt);
+    const interviews = snap.interviews.filter((i) => !i.deletedAt);
+    const tasks = snap.tasks.filter((t) => !t.deletedAt);
+    const activities = snap.activities.filter((a) => !a.deletedAt).sort((a, b) => b.at.localeCompare(a.at));
+
+    const savedAiPrefs = await getMeta<Partial<AiPreferences>>('aiPreferences');
+    const aiPreferences = normalizeAiPreferences(savedAiPrefs);
+
+    set({
+      jobs,
+      resumes,
+      interviews,
+      tasks,
+      activities,
+      aiPreferences,
+      ready: true,
+      loadError: null,
+    });
+  }
+
+  /** Attaches live Firestore listeners + checks if local guest items exist to merge/discard. */
+  async function attachCloudSyncForUser(user: AuthUserSummary) {
+    if (loadedWorkspaceUid !== user.uid) {
+      await hydrateFromActiveDb(user.uid);
+    }
+    set({ authUser: user, authReady: true });
+    safeLocalSet(ACTIVE_UID_KEY, user.uid);
+
+    // Check if Guest DB has non-demo items not yet claimed by this uid
+    const alreadyClaimed = await getGuestMeta<boolean>(`claimedBy:${user.uid}`);
+    if (!alreadyClaimed) {
+      const guest = await loadGuestSnapshot();
+      const nonDemo = <T extends { id: string; deletedAt?: string | null }>(list: T[]) => list.filter((x) => !isDemoId(x.id) && !x.deletedAt);
+      const counts = {
+        jobs: nonDemo(guest.jobs).length,
+        resumes: nonDemo(guest.resumes).length,
+        interviews: nonDemo(guest.interviews).length,
+        tasks: nonDemo(guest.tasks).length,
+      };
+      if (counts.jobs + counts.resumes + counts.interviews + counts.tasks > 0) {
+        set({ guestMigrationPrompt: { uid: user.uid, ...counts } });
+      }
+    }
+
+    syncEngine.start(user.uid, {
+      onStatus(status, pendingCount, lastSyncedAt) {
+        set((s) => ({
+          syncStatus: status,
+          pendingSyncCount: pendingCount,
+          lastSyncedAt: lastSyncedAt ?? s.lastSyncedAt,
+        }));
+      },
+      onRemoteEntity(store, remoteItems) {
+        set((s) => {
+          const existing = s[store] as Array<{ id: string }>;
+          const byId = new Map(existing.map((x) => [x.id, x]));
+          for (const item of remoteItems) {
+            if (item.deletedAt) byId.delete(item.id);
+            else byId.set(item.id, item as unknown as { id: string });
+          }
+          const next = Array.from(byId.values());
+          if (store === 'activities') {
+            (next as Activity[]).sort((a, b) => b.at.localeCompare(a.at));
+          }
+          return { [store]: next } as unknown as Partial<State>;
+        });
+      },
+      onRemoteAiPreferences(prefs) {
+        const cur = get().aiPreferences;
+        if (prefs.updatedAt >= cur.updatedAt) {
+          set({ aiPreferences: prefs });
+          void persistQuiet(setMeta('aiPreferences', prefs));
+        }
+      },
+    });
+  }
 
   /** Mutate a job's Interview Workspace atomically and persist the Job record. */
   const mutateWorkspace = (jobId: string, fn: (ws: InterviewWorkspace, job: Job) => InterviewWorkspace) => {
@@ -147,52 +334,51 @@ export const useStore = create<State>((set, get) => {
     theme: 'dark',
     search: '',
     toasts: [],
+    authUser: null,
+    authReady: false,
+    syncStatus: 'guest',
+    pendingSyncCount: 0,
+    lastSyncedAt: null,
+    guestMigrationPrompt: null,
+    aiPreferences: defaultAiPreferences(),
 
     async init() {
       try {
-        let theme: Theme = 'dark';
-        try {
-          theme = localStorage.getItem('acc-theme') === 'light' ? 'light' : 'dark';
-        } catch { /* storage blocked */ }
-
-        const snap = await loadAll();
-        let jobs = snap.jobs.map((j) => {
-          const ws = normalizeWorkspace(j.interviewWorkspace);
-          const rv = normalizeResumeVersion(j.resumeVersion);
-          return { ...j, ...(ws ? { interviewWorkspace: ws } : {}), ...(rv ? { resumeVersion: rv } : {}) };
-        });
-
-        // One-time non-destructive migration of any legacy global prep stores into job-specific workspaces
-        const alreadyMigrated = await getMeta<boolean>('jobWorkspacesMigratedV3');
-        if (!alreadyMigrated) {
-          const { jobs: migrated, changed } = migrateLegacyPrepToJobs(jobs, snap.interviews, {
-            questions: snap.questions,
-            projects: snap.projects,
-            companies: snap.companies,
-            notes: snap.notes,
-            mocks: snap.mocks,
-          });
-          jobs = migrated;
-          if (changed) await putMany('jobs', jobs);
-          await clearStores(LEGACY_PREP_STORES);
-          await setMeta('jobWorkspacesMigratedV3', true);
+        const theme: Theme = safeLocalGet('acc-theme') === 'light' ? 'light' : 'dark';
+        const lastUid = isFirebaseConfigured() ? safeLocalGet(ACTIVE_UID_KEY) : null;
+        await hydrateFromActiveDb(lastUid);
+        set({ theme });
+        if (typeof document !== 'undefined') {
+          document.documentElement.classList.toggle('dark', theme === 'dark');
         }
 
-        snap.activities.sort((a, b) => b.at.localeCompare(a.at));
-        set({ jobs, resumes: snap.resumes, interviews: snap.interviews, tasks: snap.tasks, activities: snap.activities, theme, ready: true, loadError: null });
-        document.documentElement.classList.toggle('dark', theme === 'dark');
+        if (!authUnsub) {
+          authUnsub = subscribeAuthState((user) => {
+            if (user) {
+              void attachCloudSyncForUser(user);
+            } else {
+              syncEngine.stop();
+              safeLocalSet(ACTIVE_UID_KEY, null);
+              if (loadedWorkspaceUid !== null) {
+                void hydrateFromActiveDb(null).then(() => {
+                  set({ authUser: null, authReady: true, syncStatus: 'guest', pendingSyncCount: 0, guestMigrationPrompt: null });
+                });
+              } else {
+                set({ authUser: null, authReady: true, syncStatus: 'guest', pendingSyncCount: 0 });
+              }
+            }
+          });
+        }
       } catch (e) {
         console.error(e);
-        set({ ready: true, loadError: 'Local storage (IndexedDB) is unavailable in this browser context. Data cannot be saved.' });
+        set({ ready: true, authReady: true, loadError: 'Local storage (IndexedDB) is unavailable in this browser context. Data cannot be saved.' });
       }
     },
 
     setTheme(theme) {
       set({ theme });
-      document.documentElement.classList.toggle('dark', theme === 'dark');
-      try {
-        localStorage.setItem('acc-theme', theme);
-      } catch { /* ignore */ }
+      if (typeof document !== 'undefined') document.documentElement.classList.toggle('dark', theme === 'dark');
+      safeLocalSet('acc-theme', theme);
     },
     setSearch: (search) => set({ search }),
     toast(message, tone = 'success') {
@@ -205,6 +391,157 @@ export const useStore = create<State>((set, get) => {
       const a: Activity = { id: uid(), type, message, at: nowIso(), jobId };
       set((s) => ({ activities: [a, ...s.activities].slice(0, 300) }));
       void persistQuiet(putItem('activities', a));
+    },
+
+    /* ---------------- auth & cloud sync ---------------- */
+    async signInWithGoogle() {
+      const user = await signInWithGooglePopupOrRedirect();
+      if (user) {
+        await attachCloudSyncForUser(user);
+        get().toast(`Signed in as ${user.displayName || user.email || 'Google User'}`);
+      }
+    },
+
+    async signOut() {
+      syncEngine.stop();
+      await signOutFirebase();
+      safeLocalSet(ACTIVE_UID_KEY, null);
+      await hydrateFromActiveDb(null);
+      set({ authUser: null, syncStatus: 'guest', pendingSyncCount: 0, lastSyncedAt: null, guestMigrationPrompt: null });
+      get().toast('Signed out — switched to local Guest Mode', 'info');
+    },
+
+    async resolveGuestMigration(choice) {
+      const prompt = get().guestMigrationPrompt;
+      if (!prompt) return;
+      const targetUid = prompt.uid;
+      const targetDb = userDbName(targetUid);
+      setActiveWorkspaceDb(targetUid);
+
+      if (choice === 'merge') {
+        const guest = await loadGuestSnapshot();
+        const guestFull = await loadAllFrom(GUEST_DB_NAME);
+        const keep = <T extends { id: string; deletedAt?: string | null }>(xs: T[]) => xs.filter((x) => !isDemoId(x.id) && !x.deletedAt);
+        const nowMs = Date.now();
+
+        const gJobs = keep(guest.jobs);
+        const gResumes = keep(guest.resumes);
+        const gInterviews = keep(guest.interviews);
+        const gTasks = keep(guest.tasks);
+
+        // Migrate any guest Blobs into user DB blobs store & attach FileRefs
+        for (const r of gResumes) {
+          let blob = r.file;
+          if (!blob && r.fileRef?.blobId) blob = await getBlobById(r.fileRef.blobId, GUEST_DB_NAME);
+          if (blob && !r.fileRef) {
+            const built = await buildFileRefFromBlob(blob, r.fileName || `${r.name}.pdf`, r.fileType || blob.type || 'application/octet-stream');
+            r.fileRef = built.fileRef;
+            await putBlob(built.record, targetDb);
+          } else if (blob && r.fileRef) {
+            await putBlob({ blobId: r.fileRef.blobId, blob, fileName: r.fileRef.fileName, fileType: r.fileRef.fileType, fileSize: r.fileRef.fileSize, storagePath: r.fileRef.storagePath }, targetDb);
+          }
+          r.updatedAt = r.updatedAt ?? nowIso();
+          r.clientUpdatedAtMs = r.clientUpdatedAtMs ?? nowMs;
+        }
+        for (const j of gJobs) {
+          if (j.resumeVersion) {
+            const rv = j.resumeVersion;
+            let blob = rv.file;
+            if (!blob && rv.fileRef?.blobId) blob = await getBlobById(rv.fileRef.blobId, GUEST_DB_NAME);
+            if (blob && !rv.fileRef) {
+              const built = await buildFileRefFromBlob(blob, rv.fileName || `${rv.versionName}.pdf`, rv.fileType || blob.type || 'application/octet-stream');
+              rv.fileRef = built.fileRef;
+              await putBlob(built.record, targetDb);
+            } else if (blob && rv.fileRef) {
+              await putBlob({ blobId: rv.fileRef.blobId, blob, fileName: rv.fileRef.fileName, fileType: rv.fileRef.fileType, fileSize: rv.fileRef.fileSize, storagePath: rv.fileRef.storagePath }, targetDb);
+            }
+          }
+          j.clientUpdatedAtMs = j.clientUpdatedAtMs ?? nowMs;
+        }
+
+        const mergeInto = <T extends { id: string }>(cur: T[], incoming: T[]) => {
+          const map = new Map(cur.map((x) => [x.id, x]));
+          for (const x of incoming) if (!map.has(x.id)) map.set(x.id, x);
+          return Array.from(map.values());
+        };
+
+        const mergedJobs = mergeInto(get().jobs, gJobs);
+        const mergedResumes = mergeInto(get().resumes, gResumes);
+        const mergedInterviews = mergeInto(get().interviews, gInterviews);
+        const mergedTasks = mergeInto(get().tasks, gTasks);
+
+        await Promise.all([
+          putMany('jobs', mergedJobs),
+          putMany('resumes', mergedResumes),
+          putMany('interviews', mergedInterviews),
+          putMany('tasks', mergedTasks),
+        ]);
+
+        for (const j of gJobs) await putOutbox({ key: `jobs:${j.id}`, store: 'jobs', docId: j.id, op: 'upsert', clientUpdatedAtMs: nowMs }, targetDb);
+        for (const r of gResumes) await putOutbox({ key: `resumes:${r.id}`, store: 'resumes', docId: r.id, op: 'upsert', clientUpdatedAtMs: nowMs }, targetDb);
+        for (const i of gInterviews) await putOutbox({ key: `interviews:${i.id}`, store: 'interviews', docId: i.id, op: 'upsert', clientUpdatedAtMs: nowMs }, targetDb);
+        for (const t of gTasks) await putOutbox({ key: `tasks:${t.id}`, store: 'tasks', docId: t.id, op: 'upsert', clientUpdatedAtMs: nowMs }, targetDb);
+
+        set({ jobs: mergedJobs, resumes: mergedResumes, interviews: mergedInterviews, tasks: mergedTasks });
+        void clearGuestStores(['jobs', 'resumes', 'interviews', 'tasks', 'activities']);
+        void guestFull;
+        void syncEngine.flush();
+        get().toast(`Merged ${gJobs.length} jobs and ${gResumes.length} resumes into your Google workspace`);
+      } else {
+        await clearGuestStores(['jobs', 'resumes', 'interviews', 'tasks', 'activities']);
+        get().toast('Guest local data discarded', 'info');
+      }
+
+      await setGuestMeta(`claimedBy:${targetUid}`, true);
+      set({ guestMigrationPrompt: null });
+    },
+
+    async syncNow() {
+      await syncEngine.flush();
+      await syncEngine.pushAiPreferences(get().aiPreferences);
+    },
+
+    async updateAiPreferences(patch) {
+      const cur = get().aiPreferences;
+      const next = normalizeAiPreferences({
+        ...cur,
+        ...patch,
+        selectedModels: { ...cur.selectedModels, ...(patch.selectedModels ?? {}) },
+        updatedAt: nowIso(),
+      });
+      set({ aiPreferences: next });
+      await setMeta('aiPreferences', next);
+      if (get().authUser) {
+        try {
+          await syncEngine.pushAiPreferences(next);
+        } catch (e) {
+          console.error('[aiPrefs:sync]', e);
+        }
+      }
+    },
+
+    async downloadResumeFile(fileRef, localBlob, fallbackName) {
+      let blob: Blob | null = localBlob ?? null;
+      if (!blob && fileRef?.blobId) {
+        blob = await getBlobById(fileRef.blobId);
+      }
+      if (!blob && fileRef?.storagePath) {
+        get().toast('Downloading resume from cloud storage…', 'info');
+        blob = await downloadResumeBlob(fileRef.storagePath);
+        await putBlob({
+          blobId: fileRef.blobId,
+          blob,
+          fileName: fileRef.fileName,
+          fileType: fileRef.fileType,
+          fileSize: fileRef.fileSize,
+          storagePath: fileRef.storagePath,
+        });
+      }
+      if (!blob) {
+        get().toast('No file attached for this resume.', 'error');
+        return;
+      }
+      downloadBlob(blob, fileRef?.fileName || fallbackName);
     },
 
     /* ---------------- jobs ---------------- */
@@ -222,7 +559,6 @@ export const useStore = create<State>((set, get) => {
         id, statusHistory: [{ status, at }], updatedAt: at,
         interviewWorkspace: input.interviewWorkspace,
       };
-      // Automatically create Interview Workspace if job starts in Interview status
       if (status === 'Interview' && !base.interviewWorkspace) {
         base.interviewWorkspace = createJobWorkspace(base);
       }
@@ -239,7 +575,6 @@ export const useStore = create<State>((set, get) => {
       if (patch.status && patch.status !== job.status) {
         next.statusHistory = [...job.statusHistory, { status: patch.status, at: nowIso() }];
         if (patch.status !== 'Wishlist' && !next.dateApplied) next.dateApplied = nowIso();
-        // Auto-create Interview Workspace when moving to Interview status
         if (patch.status === 'Interview' && !next.interviewWorkspace) {
           next.interviewWorkspace = createJobWorkspace(next);
         }
@@ -303,7 +638,6 @@ export const useStore = create<State>((set, get) => {
     updateWorkspaceQuestion(jobId, kind, qId, patch) {
       mutateWorkspace(jobId, (ws) => {
         const key = kind === 'behavioral' ? 'behavioralQuestions' : 'technicalQuestions';
-        // Handle kind change cleanly if user switches Technical <-> Behavioral
         const existing = ws[key].find((q) => q.id === qId);
         if (!existing) return ws;
         const updated: Question = { ...existing, ...patch };
@@ -394,21 +728,41 @@ export const useStore = create<State>((set, get) => {
       let body = text ?? '';
       if (file && !body && (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name))) body = (await file.text()).slice(0, 50_000);
       const first = get().resumes.filter((r) => !r.archived).length === 0;
+      let fileRef: FileRef | null = null;
+      if (file) {
+        const built = await buildFileRefFromBlob(file, file.name, file.type || 'application/octet-stream');
+        fileRef = built.fileRef;
+        await putBlob(built.record);
+      }
+      const now = nowIso();
       const resume: Resume = {
         id: uid(), name: name.trim() || file?.name?.replace(/\.[^.]+$/, '') || 'Untitled Resume', fileName: file?.name ?? null, fileType: file?.type ?? null, fileSize: file?.size ?? null,
-        file: file ?? null, text: body, archived: false, isDefault: first, createdAt: nowIso(),
+        file: file ?? null, fileRef, text: body, archived: false, isDefault: first, createdAt: now, updatedAt: now,
       };
       upsert('resumes', resume);
       get().log('resume', `Added resume "${resume.name}"`);
       return resume;
     },
-    updateResume(id, patch) {
+
+    async updateResume(id, patch) {
       const r = get().resumes.find((x) => x.id === id);
-      if (r) upsert('resumes', { ...r, ...patch });
+      if (!r) return;
+      const next: Resume = { ...r, ...patch, updatedAt: nowIso() };
+      if (patch.file) {
+        const resolvedName = patch.fileName || (patch.file instanceof File ? patch.file.name : r.fileName) || `${r.name}.pdf`;
+        const built = await buildFileRefFromBlob(patch.file, resolvedName, patch.fileType || patch.file.type || 'application/octet-stream');
+        next.fileRef = built.fileRef;
+        await putBlob(built.record);
+      } else if (patch.file === null) {
+        next.fileRef = null;
+      }
+      upsert('resumes', next);
     },
+
     setDefaultResume(id) {
-      for (const r of get().resumes) if (r.isDefault !== (r.id === id)) upsert('resumes', { ...r, isDefault: r.id === id, archived: r.id === id ? false : r.archived });
+      for (const r of get().resumes) if (r.isDefault !== (r.id === id)) upsert('resumes', { ...r, isDefault: r.id === id, archived: r.id === id ? false : r.archived, updatedAt: nowIso() });
     },
+
     deleteResume(id) {
       remove('resumes', id);
       for (const j of get().jobs) {
@@ -419,10 +773,12 @@ export const useStore = create<State>((set, get) => {
             ...j,
             resumeId: matchDirect ? null : j.resumeId,
             resumeVersion: matchParent && j.resumeVersion ? { ...j.resumeVersion, parentResumeId: null } : j.resumeVersion,
+            updatedAt: nowIso(),
           });
         }
       }
     },
+
     assignResume(resumeId, jobIds) {
       const set_ = new Set(jobIds);
       for (const j of get().jobs) {
@@ -443,6 +799,12 @@ export const useStore = create<State>((set, get) => {
         text = (await file.text()).slice(0, 50_000);
       }
       if (!text && parent?.text) text = parent.text;
+      let fileRef: FileRef | null = null;
+      if (file) {
+        const built = await buildFileRefFromBlob(file, file.name, file.type || 'application/octet-stream');
+        fileRef = built.fileRef;
+        await putBlob(built.record);
+      }
       const now = nowIso();
       const version: JobResumeVersion = {
         id: `${job.id}-rv-${uid().slice(0, 8)}`,
@@ -453,6 +815,7 @@ export const useStore = create<State>((set, get) => {
         fileType: file?.type ?? null,
         fileSize: file?.size ?? null,
         file,
+        fileRef,
         text,
         emphasize: opts.emphasize ?? [],
         reduceEmphasis: opts.reduceEmphasis ?? [],
@@ -471,6 +834,7 @@ export const useStore = create<State>((set, get) => {
       const cur = job.resumeVersion;
       const { file, ...rest } = patch;
       let nextFile = cur.file;
+      let nextFileRef = cur.fileRef ?? null;
       let nextFileName = rest.fileName !== undefined ? rest.fileName : cur.fileName;
       let nextFileType = rest.fileType !== undefined ? rest.fileType : cur.fileType;
       let nextFileSize = rest.fileSize !== undefined ? rest.fileSize : cur.fileSize;
@@ -480,11 +844,15 @@ export const useStore = create<State>((set, get) => {
         nextFileName = file.name;
         nextFileType = file.type;
         nextFileSize = file.size;
+        const built = await buildFileRefFromBlob(file, file.name, file.type || 'application/octet-stream');
+        nextFileRef = built.fileRef;
+        await putBlob(built.record);
         if (!nextText.trim() && (file.type.startsWith('text/') || /\.(txt|md)$/i.test(file.name))) {
           nextText = (await file.text()).slice(0, 50_000);
         }
       } else if (file === null) {
         nextFile = null;
+        nextFileRef = null;
         nextFileName = null;
         nextFileType = null;
         nextFileSize = null;
@@ -497,6 +865,7 @@ export const useStore = create<State>((set, get) => {
         parentResumeId: nextParentId,
         parentResumeName: rest.parentResumeName ?? parentObj?.name ?? cur.parentResumeName,
         file: nextFile,
+        fileRef: nextFileRef,
         fileName: nextFileName,
         fileType: nextFileType,
         fileSize: nextFileSize,
@@ -518,7 +887,7 @@ export const useStore = create<State>((set, get) => {
 
     /* ---------------- interviews ---------------- */
     addInterview(input) {
-      const iv: Interview = { ...input, id: uid() };
+      const iv: Interview = { ...input, id: uid(), updatedAt: nowIso() };
       upsert('interviews', iv);
       get().log('interview', `Scheduled ${iv.round} with ${iv.company}`, iv.jobId);
       const job = iv.jobId ? get().jobs.find((j) => j.id === iv.jobId) : undefined;
@@ -533,7 +902,7 @@ export const useStore = create<State>((set, get) => {
     },
     updateInterview(id, patch) {
       const iv = get().interviews.find((x) => x.id === id);
-      if (iv) upsert('interviews', { ...iv, ...patch });
+      if (iv) upsert('interviews', { ...iv, ...patch, updatedAt: nowIso() });
     },
     deleteInterview: (id) => remove('interviews', id),
 
@@ -541,7 +910,7 @@ export const useStore = create<State>((set, get) => {
     addTask(input) {
       const t: Task = {
         id: uid(), title: input.title.trim(), description: input.description ?? '', type: input.type ?? 'Follow-Up', priority: input.priority ?? 'Medium',
-        dueDate: input.dueDate ?? todayKey(), status: 'Open', jobId: input.jobId ?? null, completedAt: null,
+        dueDate: input.dueDate ?? todayKey(), status: 'Open', jobId: input.jobId ?? null, completedAt: null, updatedAt: nowIso(),
       };
       upsert('tasks', t);
       get().log('task', `Added task "${t.title}"`, t.jobId);
@@ -549,24 +918,25 @@ export const useStore = create<State>((set, get) => {
     },
     updateTask(id, patch) {
       const t = get().tasks.find((x) => x.id === id);
-      if (t) upsert('tasks', { ...t, ...patch });
+      if (t) upsert('tasks', { ...t, ...patch, updatedAt: nowIso() });
     },
     toggleTask(id) {
       const t = get().tasks.find((x) => x.id === id);
       if (!t) return;
       const done = t.status === 'Open';
-      upsert('tasks', { ...t, status: done ? 'Done' : 'Open', completedAt: done ? nowIso() : null });
+      upsert('tasks', { ...t, status: done ? 'Done' : 'Open', completedAt: done ? nowIso() : null, updatedAt: nowIso() });
       if (done) get().log('task', `Completed "${t.title}"`, t.jobId);
     },
     deleteTask: (id) => remove('tasks', id),
 
-    /* ---------------- data management (preserves v2 legacy & v3 job-workspace migration) ---------------- */
+    /* ---------------- data management (NEVER exports API keys!) ---------------- */
     async exportData({ includeFiles }) {
       const s = get();
       const resumes = await Promise.all(
         s.resumes.map(async (r) => {
           const { file, ...rest } = r;
-          const fileData = includeFiles && file && file.size <= 5 * 1024 * 1024 ? await blobToDataUrl(file) : null;
+          const resolved = file ?? (rest.fileRef?.blobId ? await getBlobById(rest.fileRef.blobId) : null);
+          const fileData = includeFiles && resolved && resolved.size <= 5 * 1024 * 1024 ? await blobToDataUrl(resolved) : null;
           return { ...rest, fileData };
         }),
       );
@@ -574,16 +944,17 @@ export const useStore = create<State>((set, get) => {
         s.jobs.map(async (j) => {
           if (!j.resumeVersion) return j;
           const { file, ...restRv } = j.resumeVersion;
-          const fileData = includeFiles && file && file.size <= 5 * 1024 * 1024 ? await blobToDataUrl(file) : null;
+          const resolved = file ?? (restRv.fileRef?.blobId ? await getBlobById(restRv.fileRef.blobId) : null);
+          const fileData = includeFiles && resolved && resolved.size <= 5 * 1024 * 1024 ? await blobToDataUrl(resolved) : null;
           return { ...j, resumeVersion: { ...restRv, fileData } };
         }),
       );
       const payload = {
         app: 'ai-career-copilot',
-        version: 3,
+        version: 4,
         exportedAt: nowIso(),
         includesFiles: includeFiles,
-        data: { jobs, resumes, interviews: s.interviews, tasks: s.tasks, activities: s.activities },
+        data: { jobs, resumes, interviews: s.interviews, tasks: s.tasks, activities: s.activities, aiPreferences: s.aiPreferences },
       };
       return new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     },
@@ -612,7 +983,13 @@ export const useStore = create<State>((set, get) => {
             blob = await dataUrlToBlob(fileData);
           } catch { /* skip broken file */ }
         }
-        resumes.push({ ...rest, file: blob, text: rest.text ?? '', archived: !!rest.archived, isDefault: !!rest.isDefault });
+        let fileRef = rest.fileRef ?? null;
+        if (blob) {
+          const built = await buildFileRefFromBlob(blob, rest.fileName || `${rest.name}.pdf`, rest.fileType || blob.type || 'application/octet-stream');
+          fileRef = built.fileRef;
+          await putBlob(built.record);
+        }
+        resumes.push({ ...rest, file: blob, fileRef, text: rest.text ?? '', archived: !!rest.archived, isDefault: !!rest.isDefault, updatedAt: rest.updatedAt ?? nowIso() });
       }
 
       const rawJobRows = arr<Job & { resumeVersion?: JobResumeVersion & { fileData?: string | null } }>('jobs');
@@ -628,6 +1005,11 @@ export const useStore = create<State>((set, get) => {
             } catch { /* skip broken file */ }
           }
           rv = normalizeResumeVersion({ ...restRv, file: blob });
+          if (rv && blob) {
+            const built = await buildFileRefFromBlob(blob, rv.fileName || `${rv.versionName}.pdf`, rv.fileType || blob.type || 'application/octet-stream');
+            rv.fileRef = built.fileRef;
+            await putBlob(built.record);
+          }
         }
         rawJobs.push({
           ...j,
@@ -639,7 +1021,6 @@ export const useStore = create<State>((set, get) => {
       }
       const interviews = arr<Interview>('interviews');
 
-      // Preserve legacy v2 backup migration path if top-level global prep arrays exist
       const { jobs } = migrateLegacyPrepToJobs(rawJobs, interviews, {
         questions: arr<Question>('questions'),
         projects: arr<Project>('projects'),
@@ -659,32 +1040,83 @@ export const useStore = create<State>((set, get) => {
       if (mode === 'replace') await clearStores(STORES);
       for (const key of Object.keys(CORE_STORES) as CoreKeys[]) await putMany(CORE_STORES[key] as never, incoming[key] as never);
       await setMeta('jobWorkspacesMigratedV3', true);
+
+      if (d.aiPreferences && typeof d.aiPreferences === 'object') {
+        const nextPrefs = normalizeAiPreferences(d.aiPreferences as Partial<AiPreferences>);
+        await setMeta('aiPreferences', nextPrefs);
+        set({ aiPreferences: nextPrefs });
+      }
+
+      if (get().authUser) {
+        const ms = Date.now();
+        for (const key of ['jobs', 'resumes', 'interviews', 'tasks'] as const) {
+          for (const item of incoming[key]) {
+            await putOutbox({ key: `${key}:${item.id}`, store: key, docId: item.id, op: 'upsert', clientUpdatedAtMs: ms });
+          }
+        }
+        void syncEngine.flush();
+      }
+
       const fresh = await loadAll();
       fresh.activities.sort((a, b) => b.at.localeCompare(a.at));
-      set({ jobs: fresh.jobs, resumes: fresh.resumes, interviews: fresh.interviews, tasks: fresh.tasks, activities: fresh.activities });
+      set({
+        jobs: fresh.jobs.filter((x) => !x.deletedAt),
+        resumes: fresh.resumes.filter((x) => !x.deletedAt),
+        interviews: fresh.interviews.filter((x) => !x.deletedAt),
+        tasks: fresh.tasks.filter((x) => !x.deletedAt),
+        activities: fresh.activities.filter((x) => !x.deletedAt),
+      });
       get().log('data', mode === 'replace' ? 'Restored data from backup' : 'Imported data from JSON');
       return { counts: Object.fromEntries((Object.keys(incoming) as CoreKeys[]).map((k) => [k, incoming[k].length])) };
     },
 
     async loadDemo() {
       const demo = buildDemoData();
-      for (const key of Object.keys(demo) as CoreKeys[]) await putMany(CORE_STORES[key] as never, demo[key] as never);
+      for (const key of Object.keys(demo) as CoreKeys[]) {
+        await putMany(CORE_STORES[key] as never, demo[key] as never);
+        if (get().authUser && key !== 'activities') {
+          const ms = Date.now();
+          for (const item of demo[key]) {
+            await putOutbox({ key: `${key}:${item.id}`, store: key, docId: item.id, op: 'upsert', clientUpdatedAtMs: ms });
+          }
+        }
+      }
       const fresh = await loadAll();
       fresh.activities.sort((a, b) => b.at.localeCompare(a.at));
       set({ jobs: fresh.jobs, resumes: fresh.resumes, interviews: fresh.interviews, tasks: fresh.tasks, activities: fresh.activities });
+      if (get().authUser) void syncEngine.flush();
     },
 
     async clearDemo() {
       const fresh = await loadAll();
+      const ms = Date.now();
       for (const key of Object.keys(CORE_STORES) as CoreKeys[]) {
-        for (const item of fresh[key] as Array<{ id: string }>) if (isDemoId(item.id)) await deleteItem(CORE_STORES[key], item.id);
+        for (const item of fresh[key] as Array<{ id: string }>) {
+          if (isDemoId(item.id)) {
+            await deleteItem(CORE_STORES[key], item.id);
+            if (get().authUser) await putOutbox({ key: `${key}:${item.id}`, store: key, docId: item.id, op: 'delete', clientUpdatedAtMs: ms });
+          }
+        }
       }
       const after = await loadAll();
       after.activities.sort((a, b) => b.at.localeCompare(a.at));
       set({ jobs: after.jobs, resumes: after.resumes, interviews: after.interviews, tasks: after.tasks, activities: after.activities });
+      if (get().authUser) void syncEngine.flush();
     },
 
     async clearAll() {
+      const prev = get();
+      if (prev.authUser) {
+        const ms = Date.now();
+        for (const key of ['jobs', 'resumes', 'interviews', 'tasks', 'activities'] as const) {
+          for (const item of prev[key]) {
+            await putOutbox({ key: `${key}:${item.id}`, store: key, docId: item.id, op: 'delete', clientUpdatedAtMs: ms });
+          }
+        }
+        void syncEngine.flush();
+      } else {
+        await clearOutbox();
+      }
       await clearStores(STORES);
       await setMeta('jobWorkspacesMigratedV3', true);
       set({ ...EMPTY });

@@ -3,7 +3,8 @@ import {
   GitBranch, Loader2, MessageSquare, NotebookPen, Play, Plus, Save, Search, Sparkles, Star, Target, Trash2, Trophy, Video,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { ai, AiError } from '@/lib/ai';
+import { ai, isFallbackSuggested } from '@/lib/ai';
+import { getProviderAdapter } from '@/lib/providers';
 import { resolveJobResume } from '@/lib/resumeVersion';
 import { go, goToResumeWorkspace, goToWorkspace } from '@/lib/router';
 import {
@@ -42,7 +43,7 @@ const confColor = (c: Confidence) => (c === 'High' ? '#10B981' : c === 'Medium' 
 
 export function InterviewPrepPage({ selectedJobId, onAddJob }: { selectedJobId: string | null; onAddJob: () => void }) {
   const {
-    jobs, resumes, interviews, ensureWorkspace, addWorkspaceQuestion, updateWorkspaceQuestion, reviewWorkspaceQuestion, deleteWorkspaceQuestion,
+    jobs, resumes, interviews, aiPreferences, updateAiPreferences, ensureWorkspace, addWorkspaceQuestion, updateWorkspaceQuestion, reviewWorkspaceQuestion, deleteWorkspaceQuestion,
     saveWorkspaceProject, deleteWorkspaceProject, updateWorkspaceCompanyResearch, saveWorkspaceNote, deleteWorkspaceNote, updateWorkspaceFollowUpNotes, toast,
   } = useStore();
 
@@ -96,17 +97,13 @@ export function InterviewPrepPage({ selectedJobId, onAddJob }: { selectedJobId: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedJob?.id]);
 
-  // Optional Gemini Question Coach (contextualized to this job)
-  const [aiConfigured, setAiConfigured] = useState(false);
+  // Multi-provider Question Coach (Ollama default or Personal Gemini Key)
   const [aiOpen, setAiOpen] = useState(false);
   const [aiKind, setAiKind] = useState<'technical' | 'behavioral'>('technical');
   const [aiFocus, setAiFocus] = useState('');
   const [aiBusy, setAiBusy] = useState(false);
-  const [aiErr, setAiErr] = useState('');
-
-  useEffect(() => {
-    void ai.status().then((s) => setAiConfigured(s.configured));
-  }, []);
+  const [aiErr, setAiErr] = useState<{ message: string; fallback: boolean } | null>(null);
+  const activeAdapter = getProviderAdapter(aiPreferences.activeProvider);
 
   const jobInterviews = useMemo(
     () => (selectedJob ? interviews.filter((i) => i.jobId === selectedJob.id).sort((a, b) => `${a.date}${a.time}`.localeCompare(`${b.date}${b.time}`)) : []),
@@ -145,7 +142,7 @@ export function InterviewPrepPage({ selectedJobId, onAddJob }: { selectedJobId: 
 
   async function generateAiQuestions() {
     if (!selectedJob) return;
-    setAiBusy(true); setAiErr('');
+    setAiBusy(true); setAiErr(null);
     try {
       const nextRound = jobInterviews.find((i) => i.status === 'Scheduled')?.round;
       const contextParts = [
@@ -171,7 +168,10 @@ export function InterviewPrepPage({ selectedJobId, onAddJob }: { selectedJobId: 
       setTab(aiKind);
       setAiOpen(false);
     } catch (e) {
-      setAiErr(e instanceof AiError ? e.message : 'Could not generate questions.');
+      setAiErr({
+        message: e instanceof Error ? e.message : 'Could not generate questions.',
+        fallback: isFallbackSuggested(e),
+      });
     } finally {
       setAiBusy(false);
     }
@@ -290,11 +290,9 @@ export function InterviewPrepPage({ selectedJobId, onAddJob }: { selectedJobId: 
                   <ExternalLink className="h-3.5 w-3.5" /> Open LinkedIn Job
                 </Button>
               )}
-              {aiConfigured && (
-                <Button size="sm" variant="secondary" onClick={() => { setAiErr(''); setAiFocus(ws?.companyResearch.focusAreas.join(', ') ?? ''); setAiOpen(true); }}>
-                  <Sparkles className="h-3.5 w-3.5 text-primary" /> AI Questions for {selectedJob.company}
-                </Button>
-              )}
+              <Button size="sm" variant="secondary" onClick={() => { setAiErr(null); setAiFocus(ws?.companyResearch.focusAreas.join(', ') ?? ''); setAiOpen(true); }}>
+                <Sparkles className="h-3.5 w-3.5 text-primary" /> AI Questions ({activeAdapter.label})
+              </Button>
             </div>
           </div>
 
@@ -699,7 +697,23 @@ export function InterviewPrepPage({ selectedJobId, onAddJob }: { selectedJobId: 
             {(id) => <Input id={id} value={aiFocus} onChange={(e) => setAiFocus(e.target.value)} placeholder="Playwright, API Testing, System Design" />}
           </Field>
         </div>
-        {aiErr && <p className="mt-3 text-xs text-danger" role="alert">{aiErr}</p>}
+        {aiErr && (
+          <div className="mt-3 space-y-2 rounded-lg border border-danger/30 bg-danger/10 p-3 text-xs text-danger" role="alert">
+            <p>{aiErr.message}</p>
+            {aiErr.fallback && (
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="secondary" onClick={() => { setAiOpen(false); go('settings'); }}>
+                  Configure Provider
+                </Button>
+                {aiPreferences.activeProvider !== 'ollama' && (
+                  <Button size="sm" variant="secondary" onClick={() => { void updateAiPreferences({ activeProvider: 'ollama' }); toast('Switched to local Ollama', 'info'); }}>
+                    Switch back to Ollama
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </Dialog>
     </div>
   );

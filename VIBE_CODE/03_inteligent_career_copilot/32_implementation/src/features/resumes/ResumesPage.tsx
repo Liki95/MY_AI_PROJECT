@@ -7,7 +7,7 @@ import { jobResumeVersionRows, resumeStats } from '@/lib/analytics';
 import { suggestVersionName } from '@/lib/resumeVersion';
 import { goToResumeWorkspace, goToWorkspace } from '@/lib/router';
 import type { Job, Resume } from '@/lib/types';
-import { downloadBlob, formatBytes, formatDate } from '@/lib/utils';
+import { formatBytes, formatDate } from '@/lib/utils';
 import { useStore } from '@/store/useStore';
 import { Badge, StatusBadge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -31,7 +31,7 @@ const parseTags = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolea
 export function ResumesPage({ selectedJobId }: { selectedJobId?: string | null }) {
   const {
     resumes, jobs, interviews, addResume, updateResume, setDefaultResume, deleteResume, assignResume,
-    createJobResumeVersion, updateJobResumeVersion, deleteJobResumeVersion, ensureWorkspace, toast,
+    createJobResumeVersion, updateJobResumeVersion, deleteJobResumeVersion, downloadResumeFile, ensureWorkspace, toast,
   } = useStore();
 
   const [tab, setTab] = useState<ResumeTab>(selectedJobId ? 'workspace' : 'library');
@@ -134,7 +134,7 @@ export function ResumesPage({ selectedJobId }: { selectedJobId?: string | null }
         patch.text = (await file.text()).slice(0, 50_000);
       }
     }
-    updateResume(editing.id, patch);
+    await updateResume(editing.id, patch);
     toast('Master resume updated');
     setEditing(null);
   }
@@ -265,15 +265,15 @@ export function ResumesPage({ selectedJobId }: { selectedJobId?: string | null }
                       )}
                       <Button size="sm" variant="secondary" onClick={() => openAssign(r)}><Link2 className="h-3.5 w-3.5" /> Assign Jobs</Button>
                       <Button size="sm" variant="ghost" onClick={() => openEdit(r)}><Pencil className="h-3.5 w-3.5" /> Rename / Text</Button>
-                      {r.file && (
-                        <Button size="sm" variant="ghost" onClick={() => downloadBlob(r.file!, r.fileName || `${r.name}.pdf`)}>
+                      {(r.file || r.fileRef) && (
+                        <Button size="sm" variant="ghost" onClick={() => void downloadResumeFile(r.fileRef, r.file, r.fileName || `${r.name}.pdf`)}>
                           <Download className="h-3.5 w-3.5" /> File
                         </Button>
                       )}
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={() => { updateResume(r.id, { archived: !r.archived, isDefault: r.archived ? r.isDefault : false }); toast(r.archived ? 'Resume restored' : 'Resume archived'); }}
+                        onClick={() => { void updateResume(r.id, { archived: !r.archived, isDefault: r.archived ? r.isDefault : false }); toast(r.archived ? 'Resume restored' : 'Resume archived'); }}
                       >
                         {r.archived ? <><RotateCcw className="h-3.5 w-3.5" /> Restore</> : <><Archive className="h-3.5 w-3.5" /> Archive</>}
                       </Button>
@@ -391,8 +391,8 @@ export function ResumesPage({ selectedJobId }: { selectedJobId?: string | null }
                             </span>
                             <input id={id} type="file" accept=".pdf,.doc,.docx,.txt,.md" className="hidden" onChange={(e) => setWsFile(e.target.files?.[0] ?? null)} />
                           </label>
-                          {activeJob.resumeVersion?.file && (
-                            <Button size="sm" variant="secondary" onClick={() => downloadBlob(activeJob.resumeVersion!.file!, activeJob.resumeVersion!.fileName || `${activeJob.resumeVersion!.versionName}.pdf`)}>
+                          {(activeJob.resumeVersion?.file || activeJob.resumeVersion?.fileRef) && (
+                            <Button size="sm" variant="secondary" onClick={() => void downloadResumeFile(activeJob.resumeVersion!.fileRef, activeJob.resumeVersion!.file, activeJob.resumeVersion!.fileName || `${activeJob.resumeVersion!.versionName}.pdf`)}>
                               <Download className="h-3.5 w-3.5" />
                             </Button>
                           )}

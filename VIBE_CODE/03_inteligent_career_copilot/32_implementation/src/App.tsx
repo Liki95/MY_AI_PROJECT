@@ -14,6 +14,7 @@ import { InterviewsPage } from '@/features/interviews/InterviewsPage';
 import { InterviewPrepPage } from '@/features/prep/InterviewPrepPage';
 import { TasksPage } from '@/features/tasks/TasksPage';
 import { AnalyticsPage } from '@/features/analytics/AnalyticsPage';
+import { GuestMigrationDialog } from '@/features/auth/GuestMigrationDialog';
 import { SettingsPage } from '@/features/settings/SettingsPage';
 
 export default function App() {
@@ -84,6 +85,7 @@ export default function App() {
       </div>
 
       <JobDialog open={quickAddOpen} job={null} onClose={() => setQuickAddOpen(false)} />
+      <GuestMigrationDialog />
       <Toaster />
     </div>
   );

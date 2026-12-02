@@ -36,6 +36,7 @@ export function Logo({ compact = false }: { compact?: boolean }) {
 
 export function Sidebar({ route, onNavigate, onClose }: { route: Route; onNavigate: (r: Route) => void; onClose?: () => void }) {
   const tasks = useStore((s) => s.tasks);
+  const authUser = useStore((s) => s.authUser);
   const due = tasksDue(tasks);
   return (
     <nav className="flex h-full w-64 shrink-0 flex-col border-r border-border bg-sidebar" aria-label="Main navigation">
@@ -62,11 +63,24 @@ export function Sidebar({ route, onNavigate, onClose }: { route: Route; onNaviga
           );
         })}
       </ul>
-      <div className="m-3 rounded-xl border border-border bg-elevated/50 p-3">
-        <p className="text-xs font-medium">Your data stays on this device</p>
-        <p className="mt-0.5 text-[11px] leading-snug text-muted">Stored in IndexedDB. No account, no tracking.</p>
-      </div>
-      <div className="px-5 pb-4 text-[10px] text-muted">AI Career Copilot · v2.0</div>
+      <button
+        type="button"
+        onClick={() => { onNavigate('settings'); onClose?.(); }}
+        className="m-3 rounded-xl border border-border bg-elevated/50 p-3 text-left transition-colors hover:border-primary/40"
+      >
+        {authUser ? (
+          <>
+            <p className="text-xs font-medium text-success">Cloud Synced · Offline-Ready</p>
+            <p className="mt-0.5 truncate text-[11px] leading-snug text-muted">{authUser.email || authUser.displayName || 'Google Workspace'}</p>
+          </>
+        ) : (
+          <>
+            <p className="text-xs font-medium">Guest Mode · Local Cache</p>
+            <p className="mt-0.5 text-[11px] leading-snug text-muted">Sign in with Google to sync across devices.</p>
+          </>
+        )}
+      </button>
+      <div className="px-5 pb-4 text-[10px] text-muted">AI Career Copilot · v2.1</div>
     </nav>
   );
 }

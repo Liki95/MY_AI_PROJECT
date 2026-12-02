@@ -1,11 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { aiStatus, rateLimited, runAiTask } from './gemini.js';
 
-/** Framework-agnostic HTTP handler shared by the Vite dev/preview server and the Vercel function. */
+/** Framework-agnostic HTTP handler shared by the Vite dev/preview server and Vercel. Never falls back to any shared server key. */
 export async function handleAiHttp(
   req: { method?: string; headers: IncomingMessage['headers']; socket?: { remoteAddress?: string }; body?: unknown },
   res: Pick<ServerResponse, 'statusCode' | 'setHeader' | 'end'>,
-  apiKey: string | undefined,
+  _unusedServerKey?: string,
   readBody?: () => Promise<unknown>,
 ) {
   const send = (status: number, body: unknown) => {
@@ -16,7 +16,10 @@ export async function handleAiHttp(
     res.end(JSON.stringify(body));
   };
 
-  if (req.method === 'GET') return send(200, aiStatus(apiKey));
+  const hdrKey = req.headers['x-gemini-api-key'];
+  const personalKey = Array.isArray(hdrKey) ? hdrKey[0] : hdrKey;
+
+  if (req.method === 'GET') return send(200, aiStatus(personalKey));
   if (req.method !== 'POST') return send(405, { error: { code: 'METHOD_NOT_ALLOWED', message: 'Use GET or POST.' } });
 
   const fwd = req.headers['x-forwarded-for'];
@@ -38,8 +41,10 @@ export async function handleAiHttp(
       return send(400, { error: { code: 'INVALID_INPUT', message: 'Malformed JSON.' } });
     }
   }
-  const b = (body && typeof body === 'object' ? body : {}) as { task?: unknown; payload?: unknown };
-  const result = await runAiTask(apiKey, b.task, b.payload, process.env.GEMINI_MODEL);
+  const b = (body && typeof body === 'object' ? body : {}) as { task?: unknown; payload?: unknown; model?: unknown; temperature?: unknown };
+  const preferredModel = typeof b.model === 'string' && b.model.trim() ? b.model.trim() : undefined;
+  const temperature = typeof b.temperature === 'number' && b.temperature >= 0 && b.temperature <= 1 ? b.temperature : 0.2;
+  const result = await runAiTask(personalKey, b.task, b.payload, preferredModel, temperature);
   return send(result.status, result.body);
 }
 
